@@ -3,6 +3,7 @@
 
 import * as humanize from "./humanize/index.js";
 import * as audit from "./audit/index.js";
+import * as visual from "./visual/index.js";
 
 // Prevent unhandled rejections from killing the service worker
 self.addEventListener("unhandledrejection", (event) => {
@@ -467,6 +468,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   networkRequests.delete(tabId);
   networkByRequestId.delete(tabId);
   cursorByTab.delete(tabId);
+  visual.forgetTab(tabId);
   // Drop any per-tab config override too: tab ids are recycled by the browser,
   // so a stale override would silently apply to an unrelated future tab.
   if (configState.byTab[String(tabId)]) {
@@ -682,12 +684,14 @@ async function takeScreenshot(tabId) {
     return (await cdp(tabId, "Page.captureScreenshot", params)).data;
   };
 
-  let base64 = await shot(45);
-
-  // If still too large (>350KB base64 ≈ ~262KB binary), reduce quality further
-  if (base64.length > 350000) {
-    base64 = await shot(28);
-  }
+  // The agent overlay (virtual cursor + glow) is hidden for the capture: the
+  // model must see the page, not its own cursor drawn over it.
+  let base64 = await visual.withHidden(tabId, async () => {
+    let b = await shot(45);
+    // If still too large (>350KB base64 ≈ ~262KB binary), reduce quality further
+    if (b.length > 350000) b = await shot(28);
+    return b;
+  });
 
   // The coordinate space this image is in — the single fact that made screenshot
   // bugs invisible for so long. The response reports dimensions; it says nothing
@@ -760,6 +764,8 @@ async function sendMouseEvent(tabId, params, { awaitAck = true, noAck = false } 
   const t0 = Date.now();
   dbg("input", `${params.type}(${params.x},${params.y})${params.deltaY ? ` dy=${params.deltaY}` : ""}${noAck ? " noack" : awaitAck ? "" : " raced"}`,
       { tab: tabId, x: params.x, y: params.y });
+  // Draw it: CDP input never moves the OS pointer, so mirror it on the overlay.
+  visual.pointer(tabId, params).catch(() => {});
   const send = withTimeout(
     chrome.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", params),
     CDP_TIMEOUT_MS,
@@ -804,6 +810,10 @@ async function sendMouseEvent(tabId, params, { awaitAck = true, noAck = false } 
 }
 
 async function dispatchMouse(tabId, type, x, y, opts = {}) {
+  // A lone (non-humanized) move is a jump: let the virtual cursor glide to the
+  // target first so the press that follows is seen landing. Humanized paths
+  // (noAck) are already continuous motion and need no glide.
+  if (type === "mouseMoved" && !opts.noAck) await visual.approach(tabId, x, y);
   if (opts.noAck) {
     await sendMouseEvent(
       tabId,
@@ -898,12 +908,20 @@ const CONFIG_SCHEMA = {
     "extension's isolated world, so the page cannot observe it, and captures DOM " +
     "rather than pixels — video and canvas content are not captured. This is a " +
     "mode rather than a flag because a future \"teach\" mode wants the opposite " +
-    "masking defaults."
+    "masking defaults.",
+  visual_indicators:
+    "Show a person watching the tab what the agent is doing: a virtual cursor " +
+    "that glides to each click/hover/scroll point with a click ripple, and a " +
+    "soft glow around the viewport while the agent is acting (fades ~20s after " +
+    "the last action). Purely visual: pointer-events:none, outside the DOM that " +
+    "read_page/find walk, and hidden during screenshots, so outcomes and what " +
+    "the agent sees are unchanged. Costs a short glide (~150-450ms) before each " +
+    "non-humanized click. Default true."
 };
 
 const AUDIT_MODES = ["off", "audit"];
 let configState = {
-  default: { humanize: false, humanize_speed: "fast", humanize_seed: null, audit_mode: "off" },
+  default: { humanize: false, humanize_speed: "fast", humanize_seed: null, audit_mode: "off", visual_indicators: true },
   byTab: {}
 };
 let configHydrated = null;
@@ -914,7 +932,7 @@ async function hydrateConfig() {
     const session = await chrome.storage.session.get(TAB_CONFIG_KEY);
     configState = {
       default: {
-        humanize: false, humanize_speed: "fast", humanize_seed: null, audit_mode: "off",
+        humanize: false, humanize_speed: "fast", humanize_seed: null, audit_mode: "off", visual_indicators: true,
         ...(local[CONFIG_KEY] || {})
       },
       byTab: session[TAB_CONFIG_KEY] || {}
@@ -929,7 +947,7 @@ configHydrated = hydrateConfig().then((c) => {
 });
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === "local" && changes[CONFIG_KEY]) {
-    configState.default = { humanize: false, audit_mode: "off", ...(changes[CONFIG_KEY].newValue || {}) };
+    configState.default = { humanize: false, audit_mode: "off", visual_indicators: true, ...(changes[CONFIG_KEY].newValue || {}) };
     audit.setEnabled(configState.default.audit_mode === "audit");
   }
   if (area === "session" && changes[TAB_CONFIG_KEY]) {
@@ -946,6 +964,13 @@ async function humanizeOn(tabId) {
   await configHydrated;
   return !!effectiveConfig(tabId).humanize;
 }
+
+visual.configure({
+  enabled: async (tabId) => {
+    await configHydrated;
+    return effectiveConfig(tabId).visual_indicators !== false;
+  }
+});
 
 async function writeConfig(key, value, tabId) {
   await configHydrated;
@@ -1658,6 +1683,7 @@ const toolHandlers = {
           }, { awaitAck: false });
           await sleep(humanize.thinkDelay(s, 0.5));
         } else {
+        await visual.approach(tabId, coordinate[0], coordinate[1]);
         await sendMouseEvent(tabId, {
           type: "mouseWheel",
           x: coordinate[0],
@@ -2495,7 +2521,15 @@ const toolHandlers = {
     if (!key || typeof key !== "string") {
       return { content: [{ type: "text", text: "set_config requires 'key' (a string)." }] };
     }
-    const effective = await writeConfig(key, value === undefined ? null : value, tabId);
+    // The tool schema spells "clear" as the string "null" (MCP clients send it
+    // that way), and stored verbatim it is truthy: humanize would turn ON.
+    const cleared = value === undefined || value === null || value === "null";
+    const effective = await writeConfig(key, cleared ? null : value, tabId);
+    // Switching the overlay off should clear it now, not after the idle fade.
+    if (key === "visual_indicators" && value === false) {
+      if (tabId !== undefined && tabId !== null) visual.off(tabId);
+      else (await chrome.tabs.query({})).forEach((t) => visual.off(t.id));
+    }
     const scope =
       tabId === undefined || tabId === null ? "default (all tabs)" : `tab ${tabId}`;
     const known = Object.prototype.hasOwnProperty.call(CONFIG_SCHEMA, key)
@@ -2571,6 +2605,9 @@ const toolHandlers = {
 };
 
 // --- Tool dispatch ---
+// Tools that do not act on a page: they never light the agent overlay.
+const VISUAL_SKIP_TOOLS = new Set(["get_config", "set_config", "debug_timings", "debug", "tabs_close_mcp"]);
+
 async function handleToolRequest(id, tool, args) {
   // recording_ack arrives from the MCP server when Claude confirms receipt of
   // a recording_complete event. Mark it delivered so stopRecording() can
@@ -2620,7 +2657,12 @@ async function handleToolRequest(id, tool, args) {
   }
   try {
     const t0 = Date.now();
+    // Frame the tab while the agent works in it (renewed again on completion,
+    // so the glow outlasts the action by the idle window, not the start).
+    const glowTab = VISUAL_SKIP_TOOLS.has(tool) ? null : args && args.tabId;
+    visual.activity(glowTab).catch(() => {});
     const result = await handler(args);
+    visual.activity(glowTab).catch(() => {});
     // Record the SHAPE of the reply, not the reply. Echoing the response text
     // here would make the stream a copy of what the caller already received,
     // which is worth nothing to them; what they cannot see is how long it took

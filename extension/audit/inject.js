@@ -78,7 +78,10 @@
           media: 800,
           input: "last"
         },
-        maskAllInputs: !!opts.maskInputs
+        maskAllInputs: !!opts.maskInputs,
+        // The agent overlay (virtual cursor + glow, overlay.js) is extension
+        // chrome, not page content; keep it out of the replay.
+        blockSelector: "ocic-agent-overlay"
       });
     } catch (e) {
       return { ok: false, error: String(e && e.message) };

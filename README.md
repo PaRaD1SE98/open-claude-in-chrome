@@ -505,6 +505,29 @@ Note that typing emits real `keydown`/`keyup` events **regardless** of this
 setting — that is parity with Claude in Chrome, which does the same, not a
 humanization extra. `humanize` only changes the timing between them.
 
+## Visual indicators
+
+CDP input never moves the operator's real mouse, so someone watching the tab
+otherwise sees elements react with no visible cause. With `visual_indicators`
+on (the default), the tab shows what the agent is doing:
+
+- a **virtual cursor** that glides to each click, hover, scroll and drag point,
+  with a ripple on every press;
+- a **soft glow around the viewport** while the agent is acting, which fades
+  about 20s after its last action and carries over when a click opens a new
+  page.
+
+Both use the blue of the `MCP` tab group. The overlay is purely visual: every
+element is `pointer-events: none`, it hangs off `<html>` in a closed shadow root
+(outside what `read_page`, `find` and `get_page_text` walk), and it is hidden
+for the moment a screenshot is taken, so the model never sees its own cursor
+and outcomes are unchanged. The only cost is a short glide (~150-450ms) before
+each non-humanized click. To turn it off:
+
+```
+set_config({ key: "visual_indicators", value: false })
+```
+
 ## Auditing agent sessions
 
 Watch back what an agent did in the browser, instead of asking the session to
